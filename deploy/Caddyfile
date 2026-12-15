@@ -1,0 +1,16 @@
+{$SITE_ADDRESS::80} {
+	encode gzip
+
+	# Allow up to 60 MB spreadsheet uploads cleanly
+	request_body {
+		max_size 60MB
+	}
+
+	header {
+		-Server
+	}
+
+	reverse_proxy app:3001 {
+		header_up X-Real-IP {remote_host}
+	}
+}
