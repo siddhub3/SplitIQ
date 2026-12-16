@@ -9,7 +9,8 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: 'http://localhost:3001',
-        changeOrigin: true,
+        // Preserve the browser's Host header so server CSRF origin checks match localhost:5173
+        changeOrigin: false,
       },
     },
   },

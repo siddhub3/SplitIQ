@@ -2,16 +2,16 @@ services:
   - type: web
     name: crm-data-enrichment-pipeline
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: "3001"
-      - key: DATA_DIR
-        value: /var/data
-    disk:
-      name: pipeline-sqlite-data
-      mountPath: /var/data
-      sizeGB: 1
+      - key: DATABASE_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

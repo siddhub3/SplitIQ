@@ -98,31 +98,41 @@ const authRateLimiter = createRateLimiter({
   message: 'Too many authentication attempts. Please try again in 15 minutes.',
 });
 
-function extractSessionUser(req: AuthedRequest): {
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>,
+) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    void fn(req, res, next).catch(next);
+  };
+}
+
+async function extractSessionUser(req: AuthedRequest): Promise<{
   user: PublicUser | null;
   token: string;
-} {
+}> {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies[SESSION_COOKIE_NAME] ?? '';
   if (!token) return { user: null, token: '' };
-  const user = store.getUserBySessionToken(token);
+  const user = await store.getUserBySessionToken(token);
   return { user, token };
 }
 
-function requireAuth(
-  req: AuthedRequest,
-  res: Response,
-  next: NextFunction,
-): void {
-  const { user, token } = extractSessionUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
-  }
-  req.user = user;
-  req.sessionToken = token;
-  next();
-}
+const requireAuth = asyncHandler(
+  async (
+    req: AuthedRequest,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    const { user, token } = await extractSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    req.user = user;
+    req.sessionToken = token;
+    next();
+  },
+);
 
 function requireAdmin(
   req: AuthedRequest,
@@ -158,205 +168,223 @@ function isValidEmailFormat(email: string): boolean {
 // ==================== Public Health & Auth Endpoints ====================
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
-
-app.get('/api/auth/me', (req: AuthedRequest, res: Response) => {
-  const needsSetup = store.getUserCount() === 0;
-  const { user } = extractSessionUser(req);
   res.json({
-    authenticated: Boolean(user),
-    needsSetup,
-    user,
+    status: 'ok',
+    storage: store.backendName,
+    timestamp: new Date().toISOString(),
   });
 });
+
+app.get(
+  '/api/auth/me',
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    const needsSetup = (await store.getUserCount()) === 0;
+    const { user } = await extractSessionUser(req);
+    res.json({
+      authenticated: Boolean(user),
+      needsSetup,
+      user,
+    });
+  }),
+);
 
 // One-time Initial Admin Bootstrap (permanently locked once 1 user exists)
-app.post('/api/auth/setup', authRateLimiter, (req: Request, res: Response) => {
-  if (store.getUserCount() > 0) {
-    res.status(403).json({
-      error: 'Initial setup is already completed. Contact an Administrator.',
+app.post(
+  '/api/auth/setup',
+  authRateLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    if ((await store.getUserCount()) > 0) {
+      res.status(403).json({
+        error: 'Initial setup is already completed. Contact an Administrator.',
+      });
+      return;
+    }
+
+    const { name, email, password } = req.body as {
+      name?: string;
+      email?: string;
+      password?: string;
+    };
+
+    if (!name?.trim() || !email?.trim() || !isValidEmailFormat(email)) {
+      res.status(400).json({ error: 'Valid name and email are required.' });
+      return;
+    }
+
+    const pwErr = validatePasswordStrength(password ?? '');
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+
+    const admin = await store.createUser({
+      email,
+      name,
+      password: password!,
+      role: 'admin',
+      status: 'active',
+      canExport: true,
+      mustChangePassword: false,
     });
-    return;
-  }
 
-  const { name, email, password } = req.body as {
-    name?: string;
-    email?: string;
-    password?: string;
-  };
-
-  if (!name?.trim() || !email?.trim() || !isValidEmailFormat(email)) {
-    res.status(400).json({ error: 'Valid name and email are required.' });
-    return;
-  }
-
-  const pwErr = validatePasswordStrength(password ?? '');
-  if (pwErr) {
-    res.status(400).json({ error: pwErr });
-    return;
-  }
-
-  const admin = store.createUser({
-    email,
-    name,
-    password: password!,
-    role: 'admin',
-    status: 'active',
-    canExport: true,
-    mustChangePassword: false,
-  });
-
-  const token = generateSessionToken();
-  const ip = getClientIp(req);
-  store.createAuthSession(
-    admin.id,
-    token,
-    ip,
-    req.headers['user-agent'] ?? '',
-  );
-  store.addAuditLog(
-    'ADMIN_BOOTSTRAP',
-    admin.email,
-    admin.email,
-    'Initial Admin account created.',
-    ip,
-  );
-  setSessionCookie(req, res, token);
-  res.status(201).json({ user: admin });
-});
-
-app.post('/api/auth/login', authRateLimiter, (req: Request, res: Response) => {
-  const { email, password } = req.body as {
-    email?: string;
-    password?: string;
-  };
-  const ip = getClientIp(req);
-  const cleanEmail = (email ?? '').trim().toLowerCase();
-
-  if (!cleanEmail || !password) {
-    res.status(400).json({ error: 'Email and password are required.' });
-    return;
-  }
-
-  const userRow = store.getUserByEmail(cleanEmail);
-  if (!userRow) {
-    store.addAuditLog(
-      'LOGIN_FAILED',
-      cleanEmail,
-      null,
-      'Unknown email login attempt.',
+    const token = generateSessionToken();
+    const ip = getClientIp(req);
+    await store.createAuthSession(
+      admin.id,
+      token,
+      ip,
+      req.headers['user-agent'] ?? '',
+    );
+    await store.addAuditLog(
+      'ADMIN_BOOTSTRAP',
+      admin.email,
+      admin.email,
+      'Initial Admin account created.',
       ip,
     );
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
+    setSessionCookie(req, res, token);
+    res.status(201).json({ user: admin });
+  }),
+);
 
-  if (
-    userRow.locked_until &&
-    new Date(userRow.locked_until).getTime() > Date.now()
-  ) {
-    store.addAuditLog(
-      'LOGIN_BLOCKED_LOCKOUT',
-      cleanEmail,
-      cleanEmail,
-      'Login blocked due to temporary lockout after repeated failures.',
+app.post(
+  '/api/auth/login',
+  authRateLimiter,
+  asyncHandler(async (req: Request, res: Response) => {
+    const { email, password } = req.body as {
+      email?: string;
+      password?: string;
+    };
+    const ip = getClientIp(req);
+    const cleanEmail = (email ?? '').trim().toLowerCase();
+
+    if (!cleanEmail || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    const userRow = await store.getUserByEmail(cleanEmail);
+    if (!userRow) {
+      await store.addAuditLog(
+        'LOGIN_FAILED',
+        cleanEmail,
+        null,
+        'Unknown email login attempt.',
+        ip,
+      );
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    if (
+      userRow.locked_until &&
+      new Date(userRow.locked_until).getTime() > Date.now()
+    ) {
+      await store.addAuditLog(
+        'LOGIN_BLOCKED_LOCKOUT',
+        cleanEmail,
+        cleanEmail,
+        'Login blocked due to temporary lockout after repeated failures.',
+        ip,
+      );
+      res.status(423).json({
+        error:
+          'Account temporarily locked due to multiple failed login attempts. Try again later or contact Admin.',
+      });
+      return;
+    }
+
+    if (!verifyPassword(password, userRow.password_hash)) {
+      const { lockedUntil } = await store.recordFailedLogin(userRow.id);
+      await store.addAuditLog(
+        'LOGIN_FAILED',
+        cleanEmail,
+        cleanEmail,
+        lockedUntil
+          ? 'Invalid password; account locked for 15 minutes.'
+          : 'Invalid password.',
+        ip,
+      );
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    if (userRow.status === 'pending') {
+      await store.addAuditLog(
+        'LOGIN_BLOCKED_PENDING',
+        cleanEmail,
+        cleanEmail,
+        'Pending user attempted login before Admin approval.',
+        ip,
+      );
+      res.status(403).json({
+        error:
+          'Your access request is pending Administrator approval.',
+      });
+      return;
+    }
+
+    if (userRow.status !== 'active') {
+      await store.addAuditLog(
+        'LOGIN_BLOCKED_DISABLED',
+        cleanEmail,
+        cleanEmail,
+        'Disabled account attempted login.',
+        ip,
+      );
+      res.status(403).json({
+        error: 'Your account has been disabled by an Administrator.',
+      });
+      return;
+    }
+
+    const publicUser = await store.recordSuccessfulLogin(userRow.id);
+    const token = generateSessionToken();
+    await store.createAuthSession(
+      publicUser.id,
+      token,
+      ip,
+      req.headers['user-agent'] ?? '',
+    );
+    await store.addAuditLog(
+      'LOGIN_SUCCESS',
+      publicUser.email,
+      publicUser.email,
+      `Signed in (${publicUser.role}).`,
       ip,
     );
-    res.status(423).json({
-      error:
-        'Account temporarily locked due to multiple failed login attempts. Try again later or contact Admin.',
-    });
-    return;
-  }
+    setSessionCookie(req, res, token);
+    res.json({ user: publicUser });
+  }),
+);
 
-  if (!verifyPassword(password, userRow.password_hash)) {
-    const { lockedUntil } = store.recordFailedLogin(userRow.id);
-    store.addAuditLog(
-      'LOGIN_FAILED',
-      cleanEmail,
-      cleanEmail,
-      lockedUntil
-        ? 'Invalid password; account locked for 15 minutes.'
-        : 'Invalid password.',
-      ip,
-    );
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
-
-  if (userRow.status === 'pending') {
-    store.addAuditLog(
-      'LOGIN_BLOCKED_PENDING',
-      cleanEmail,
-      cleanEmail,
-      'Pending user attempted login before Admin approval.',
-      ip,
-    );
-    res.status(403).json({
-      error:
-        'Your access request is pending Administrator approval.',
-    });
-    return;
-  }
-
-  if (userRow.status !== 'active') {
-    store.addAuditLog(
-      'LOGIN_BLOCKED_DISABLED',
-      cleanEmail,
-      cleanEmail,
-      'Disabled account attempted login.',
-      ip,
-    );
-    res.status(403).json({
-      error: 'Your account has been disabled by an Administrator.',
-    });
-    return;
-  }
-
-  const publicUser = store.recordSuccessfulLogin(userRow.id);
-  const token = generateSessionToken();
-  store.createAuthSession(
-    publicUser.id,
-    token,
-    ip,
-    req.headers['user-agent'] ?? '',
-  );
-  store.addAuditLog(
-    'LOGIN_SUCCESS',
-    publicUser.email,
-    publicUser.email,
-    `Signed in (${publicUser.role}).`,
-    ip,
-  );
-  setSessionCookie(req, res, token);
-  res.json({ user: publicUser });
-});
-
-app.post('/api/auth/logout', (req: AuthedRequest, res: Response) => {
-  const { user, token } = extractSessionUser(req);
-  if (token) {
-    store.deleteAuthSession(token);
-  }
-  if (user) {
-    store.addAuditLog(
-      'LOGOUT',
-      user.email,
-      user.email,
-      'User signed out.',
-      getClientIp(req),
-    );
-  }
-  clearSessionCookie(req, res);
-  res.json({ ok: true });
-});
+app.post(
+  '/api/auth/logout',
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    const { user, token } = await extractSessionUser(req);
+    if (token) {
+      await store.deleteAuthSession(token);
+    }
+    if (user) {
+      await store.addAuditLog(
+        'LOGOUT',
+        user.email,
+        user.email,
+        'User signed out.',
+        getClientIp(req),
+      );
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  }),
+);
 
 // Request access: strictly creates a PENDING account — cannot access dashboard until Admin approves
 app.post(
   '/api/auth/request-access',
   authRateLimiter,
-  (req: Request, res: Response) => {
-    if (store.getUserCount() === 0) {
+  asyncHandler(async (req: Request, res: Response) => {
+    if ((await store.getUserCount()) === 0) {
       res.status(400).json({
         error: 'No Admin exists yet. Complete Initial Admin Setup first.',
       });
@@ -381,7 +409,7 @@ app.post(
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const existing = store.getUserByEmail(cleanEmail);
+    const existing = await store.getUserByEmail(cleanEmail);
     if (existing) {
       res.status(409).json({
         error:
@@ -390,7 +418,7 @@ app.post(
       return;
     }
 
-    store.createUser({
+    await store.createUser({
       email: cleanEmail,
       name: name.trim(),
       password: password!,
@@ -399,7 +427,7 @@ app.post(
       canExport: false,
       mustChangePassword: false,
     });
-    store.addAuditLog(
+    await store.addAuditLog(
       'ACCESS_REQUESTED',
       cleanEmail,
       cleanEmail,
@@ -411,18 +439,18 @@ app.post(
       message:
         'Access request submitted. An Administrator must approve your account before you can sign in.',
     });
-  },
+  }),
 );
 
 app.post(
   '/api/auth/change-password',
   requireAuth,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     const { currentPassword, newPassword } = req.body as {
       currentPassword?: string;
       newPassword?: string;
     };
-    const userRow = store.getUserById(req.user!.id);
+    const userRow = await store.getUserById(req.user!.id);
     if (!userRow || !verifyPassword(currentPassword ?? '', userRow.password_hash)) {
       res.status(400).json({ error: 'Current password is incorrect.' });
       return;
@@ -434,7 +462,7 @@ app.post(
       return;
     }
 
-    const updated = store.updateUser(userRow.id, {
+    const updated = await store.updateUser(userRow.id, {
       newPassword,
       mustChangePassword: false,
     });
@@ -442,13 +470,13 @@ app.post(
     // Re-issue a fresh session cookie after revoking old sessions
     const token = generateSessionToken();
     const ip = getClientIp(req);
-    store.createAuthSession(
+    await store.createAuthSession(
       updated.id,
       token,
       ip,
       req.headers['user-agent'] ?? '',
     );
-    store.addAuditLog(
+    await store.addAuditLog(
       'PASSWORD_CHANGED',
       updated.email,
       updated.email,
@@ -457,7 +485,7 @@ app.post(
     );
     setSessionCookie(req, res, token);
     res.json({ user: updated });
-  },
+  }),
 );
 
 // ==================== Admin Access Control Endpoints ====================
@@ -466,16 +494,16 @@ app.get(
   '/api/admin/users',
   requireAuth,
   requireAdmin,
-  (_req: AuthedRequest, res: Response) => {
-    res.json({ users: store.listUsers() });
-  },
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
+    res.json({ users: await store.listUsers() });
+  }),
 );
 
 app.post(
   '/api/admin/users',
   requireAuth,
   requireAdmin,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     const { name, email, password, role, canExport, mustChangePassword } =
       req.body as {
         name?: string;
@@ -498,13 +526,13 @@ app.post(
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    if (store.getUserByEmail(cleanEmail)) {
+    if (await store.getUserByEmail(cleanEmail)) {
       res.status(409).json({ error: 'A user with that email already exists.' });
       return;
     }
 
     const validRole: UserRole = role === 'admin' ? 'admin' : 'analyst';
-    const created = store.createUser({
+    const created = await store.createUser({
       email: cleanEmail,
       name: name.trim(),
       password: password!,
@@ -514,7 +542,7 @@ app.post(
       mustChangePassword: Boolean(mustChangePassword),
     });
 
-    store.addAuditLog(
+    await store.addAuditLog(
       'USER_CREATED',
       req.user!.email,
       created.email,
@@ -522,14 +550,14 @@ app.post(
       getClientIp(req),
     );
     res.status(201).json({ user: created });
-  },
+  }),
 );
 
 app.patch(
   '/api/admin/users/:id',
   requireAuth,
   requireAdmin,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
       const targetId = Number(req.params.id);
       if (!Number.isInteger(targetId)) {
@@ -537,7 +565,7 @@ app.patch(
         return;
       }
 
-      const before = store.getUserById(targetId);
+      const before = await store.getUserById(targetId);
       if (!before) {
         res.status(404).json({ error: 'User not found.' });
         return;
@@ -561,7 +589,7 @@ app.patch(
         }
       }
 
-      const updated = store.updateUser(targetId, {
+      const updated = await store.updateUser(targetId, {
         name,
         role: role === 'admin' || role === 'analyst' ? role : undefined,
         status:
@@ -583,7 +611,7 @@ app.patch(
             ? 'USER_DISABLED'
             : 'USER_UPDATED';
 
-      store.addAuditLog(
+      await store.addAuditLog(
         eventType,
         req.user!.email,
         updated.email,
@@ -599,14 +627,14 @@ app.patch(
         error: err instanceof Error ? err.message : 'Failed to update user.',
       });
     }
-  },
+  }),
 );
 
 app.delete(
   '/api/admin/users/:id',
   requireAuth,
   requireAdmin,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
       const targetId = Number(req.params.id);
       if (!Number.isInteger(targetId)) {
@@ -617,13 +645,13 @@ app.delete(
         res.status(400).json({ error: 'You cannot delete your own account.' });
         return;
       }
-      const target = store.getUserById(targetId);
+      const target = await store.getUserById(targetId);
       if (!target) {
         res.status(404).json({ error: 'User not found.' });
         return;
       }
-      store.deleteUser(targetId);
-      store.addAuditLog(
+      await store.deleteUser(targetId);
+      await store.addAuditLog(
         'USER_DELETED',
         req.user!.email,
         target.email,
@@ -636,29 +664,33 @@ app.delete(
         error: err instanceof Error ? err.message : 'Failed to delete user.',
       });
     }
-  },
+  }),
 );
 
 app.get(
   '/api/admin/audit-logs',
   requireAuth,
   requireAdmin,
-  (_req: AuthedRequest, res: Response) => {
-    res.json({ logs: store.listAuditLogs(200) });
-  },
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
+    res.json({ logs: await store.listAuditLogs(200) });
+  }),
 );
 
 // ==================== Protected Settings & Session Endpoints ====================
 
-app.get('/api/settings', requireAuth, (_req: AuthedRequest, res: Response) => {
-  res.json(store.getSettings());
-});
+app.get(
+  '/api/settings',
+  requireAuth,
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
+    res.json(await store.getSettings());
+  }),
+);
 
 app.put(
   '/api/settings',
   requireAuth,
   requireAdmin,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     const body = req.body as Partial<PipelineSettings> & {
       clearGeminiApiKey?: boolean;
     };
@@ -671,7 +703,7 @@ app.put(
       return;
     }
 
-    const savedRaw = store.saveSettings({
+    const savedRaw = await store.saveSettings({
       baseCrmUrl: body.baseCrmUrl,
       rolePrefixes: body.rolePrefixes,
       personalDomains: body.personalDomains,
@@ -694,7 +726,7 @@ app.put(
       clearGeminiApiKey: Boolean(body.clearGeminiApiKey),
     });
 
-    const session = store.getSession();
+    const session = await store.getSession();
     let updatedPhase1 = session.phase1;
     if (session.phase1 && req.query.reapply === 'true') {
       updatedPhase1 = reclassifyPhase1(
@@ -702,10 +734,10 @@ app.put(
         savedRaw,
         session.phase1.domainOverrides ?? {},
       );
-      store.savePhase1(updatedPhase1);
+      await store.savePhase1(updatedPhase1);
     }
 
-    store.addAuditLog(
+    await store.addAuditLog(
       'SETTINGS_UPDATED',
       req.user!.email,
       null,
@@ -717,21 +749,21 @@ app.put(
       settings: store.toPublicSettings(savedRaw),
       phase1: updatedPhase1,
     });
-  },
+  }),
 );
 
 app.post(
   '/api/settings/reset',
   requireAuth,
   requireAdmin,
-  (req: AuthedRequest, res: Response) => {
-    const prevRaw = store.getSettingsRaw();
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    const prevRaw = await store.getSettingsRaw();
     const defaults = getDefaultSettings();
-    const savedRaw = store.saveSettings({
+    const savedRaw = await store.saveSettings({
       ...defaults,
       geminiApiKey: prevRaw.geminiApiKey,
     });
-    store.addAuditLog(
+    await store.addAuditLog(
       'SETTINGS_RESET',
       req.user!.email,
       null,
@@ -739,19 +771,23 @@ app.post(
       getClientIp(req),
     );
     res.json(store.toPublicSettings(savedRaw));
-  },
+  }),
 );
 
-app.get('/api/session', requireAuth, (_req: AuthedRequest, res: Response) => {
-  res.json(store.getSession());
-});
+app.get(
+  '/api/session',
+  requireAuth,
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
+    res.json(await store.getSession());
+  }),
+);
 
 app.delete(
   '/api/session',
   requireAuth,
-  (req: AuthedRequest, res: Response) => {
-    store.clearSession();
-    store.addAuditLog(
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    await store.clearSession();
+    await store.addAuditLog(
       'PIPELINE_RESET',
       req.user!.email,
       null,
@@ -759,7 +795,7 @@ app.delete(
       getClientIp(req),
     );
     res.json({ ok: true });
-  },
+  }),
 );
 
 // ==================== Protected Phase 1 & Phase 2 Endpoints ====================
@@ -768,7 +804,7 @@ app.post(
   '/api/phase1/process',
   requireAuth,
   upload.single('file'),
-  async (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
       if (!req.file) {
         res.status(400).json({ error: 'No RDS file uploaded.' });
@@ -777,7 +813,7 @@ app.post(
       validateUploadedSpreadsheetFile(req.file);
 
       const t0 = performance.now();
-      const rawSettings = store.getSettingsRaw();
+      const rawSettings = await store.getSettingsRaw();
       const qUseAi = req.query.useAi;
       const useAi =
         qUseAi === 'true'
@@ -797,7 +833,7 @@ app.post(
         { useAi },
       );
 
-      const savedRaw = store.saveSettings(updatedSettings);
+      const savedRaw = await store.saveSettings(updatedSettings);
       const result = finalizePhase1(
         scoped,
         req.file.originalname,
@@ -806,9 +842,9 @@ app.post(
         report,
         t0,
       );
-      store.savePhase1(result);
+      await store.savePhase1(result);
 
-      store.addAuditLog(
+      await store.addAuditLog(
         'PHASE1_PROCESSED',
         req.user!.email,
         null,
@@ -828,21 +864,21 @@ app.post(
             : 'Failed to process RDS spreadsheet.',
       });
     }
-  },
+  }),
 );
 
 app.post(
   '/api/phase1/verify-domains',
   requireAuth,
-  async (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
-      const session = store.getSession();
+      const session = await store.getSession();
       if (!session.phase1) {
         res.status(400).json({ error: 'No Phase 1 RDS session active.' });
         return;
       }
 
-      const rawSettings = store.getSettingsRaw();
+      const rawSettings = await store.getSettingsRaw();
       const bodyUseAi = (req.body as { useAi?: boolean } | undefined)?.useAi;
       const useAi =
         typeof bodyUseAi === 'boolean'
@@ -853,7 +889,7 @@ app.post(
         rawSettings,
         { useAi },
       );
-      const savedRaw = store.saveSettings(updatedSettings);
+      const savedRaw = await store.saveSettings(updatedSettings);
 
       const updated = reclassifyPhase1(
         session.phase1,
@@ -861,9 +897,9 @@ app.post(
         session.phase1.domainOverrides ?? {},
         report,
       );
-      store.savePhase1(updated);
+      await store.savePhase1(updated);
 
-      store.addAuditLog(
+      await store.addAuditLog(
         'DOMAINS_VERIFIED',
         req.user!.email,
         null,
@@ -878,15 +914,15 @@ app.post(
     } catch {
       res.status(500).json({ error: 'Failed to run AI domain verification.' });
     }
-  },
+  }),
 );
 
 app.post(
   '/api/phase1/reclassify',
   requireAuth,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
-      const session = store.getSession();
+      const session = await store.getSession();
       if (!session.phase1) {
         res.status(400).json({ error: 'No Phase 1 RDS session active.' });
         return;
@@ -906,7 +942,7 @@ app.post(
         addDomainToBusiness?: string;
       };
 
-      let rawSettings = store.getSettingsRaw();
+      let rawSettings = await store.getSettingsRaw();
       const overrides: Record<string, EmailClassification> = {
         ...(session.phase1.domainOverrides ?? {}),
       };
@@ -914,7 +950,7 @@ app.post(
       if (addDomainToSettings) {
         const dom = addDomainToSettings.trim().toLowerCase();
         if (dom) {
-          rawSettings = store.saveSettings({
+          rawSettings = await store.saveSettings({
             ...rawSettings,
             personalDomains: [...rawSettings.personalDomains, dom],
             knownBusinessDomains: rawSettings.knownBusinessDomains.filter(
@@ -928,7 +964,7 @@ app.post(
       if (addDomainToBusiness) {
         const dom = addDomainToBusiness.trim().toLowerCase();
         if (dom) {
-          rawSettings = store.saveSettings({
+          rawSettings = await store.saveSettings({
             ...rawSettings,
             personalDomains: rawSettings.personalDomains.filter(
               (p) => p !== dom,
@@ -978,7 +1014,7 @@ app.post(
         overrides,
         nextReport,
       );
-      store.savePhase1(updated);
+      await store.savePhase1(updated);
 
       res.json({
         phase1: updated,
@@ -989,15 +1025,15 @@ app.post(
         error: err instanceof Error ? err.message : 'Failed to reclassify.',
       });
     }
-  },
+  }),
 );
 
 app.post(
   '/api/phase1/check-domains',
   requireAuth,
-  async (_req: AuthedRequest, res: Response) => {
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
     try {
-      const session = store.getSession();
+      const session = await store.getSession();
       if (!session.phase1) {
         res.status(400).json({ error: 'No Phase 1 RDS session active.' });
         return;
@@ -1008,16 +1044,16 @@ app.post(
     } catch {
       res.status(500).json({ error: 'Failed to run MX domain check.' });
     }
-  },
+  }),
 );
 
 app.post(
   '/api/phase2/process',
   requireAuth,
   upload.single('file'),
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
-      const session = store.getSession();
+      const session = await store.getSession();
       if (!session.phase1) {
         res.status(400).json({
           error:
@@ -1040,9 +1076,9 @@ app.post(
         req.file.originalname,
         session.phase1,
       );
-      store.savePhase2(result);
+      await store.savePhase2(result);
 
-      store.addAuditLog(
+      await store.addAuditLog(
         'PHASE2_PROCESSED',
         req.user!.email,
         null,
@@ -1059,14 +1095,14 @@ app.post(
             : 'Failed to process EDS spreadsheet.',
       });
     }
-  },
+  }),
 );
 
 app.get(
   '/api/sample/:type',
   requireAuth,
   requireExportPermission,
-  (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     const { type } = req.params;
     if (type === 'rds') {
       const buf = getSampleRdsCsv();
@@ -1080,7 +1116,7 @@ app.get(
     }
 
     if (type === 'eds') {
-      const session = store.getSession();
+      const session = await store.getSession();
       const dsRows =
         session.phase1?.dsRows ??
         processPhase1(
@@ -1089,7 +1125,7 @@ app.get(
             rows: buildSampleRdsRows(),
           },
           'sample_RDS_raw_export.csv',
-          store.getSettingsRaw(),
+          await store.getSettingsRaw(),
         ).dsRows;
       const buf = getSampleEdsCsv(dsRows);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1102,16 +1138,16 @@ app.get(
     }
 
     res.status(404).json({ error: 'Unknown sample type.' });
-  },
+  }),
 );
 
 app.post(
   '/api/sample/run-phase1',
   requireAuth,
-  async (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
       const t0 = performance.now();
-      const rawSettings = store.getSettingsRaw();
+      const rawSettings = await store.getSettingsRaw();
       const qUseAi = req.query.useAi;
       const bodyUseAi = (req.body as { useAi?: boolean } | undefined)?.useAi;
       const useAi =
@@ -1132,7 +1168,7 @@ app.post(
         rawSettings,
         { useAi },
       );
-      const savedRaw = store.saveSettings(updatedSettings);
+      const savedRaw = await store.saveSettings(updatedSettings);
       const result = finalizePhase1(
         scoped,
         'sample_RDS_raw_export.csv',
@@ -1141,7 +1177,7 @@ app.post(
         report,
         t0,
       );
-      store.savePhase1(result);
+      await store.savePhase1(result);
       res.json({
         ...result,
         settings: store.toPublicSettings(savedRaw),
@@ -1149,14 +1185,14 @@ app.post(
     } catch {
       res.status(500).json({ error: 'Failed to run sample Phase 1.' });
     }
-  },
+  }),
 );
 
 app.post(
   '/api/sample/run-phase2',
   requireAuth,
-  (_req: AuthedRequest, res: Response) => {
-    const session = store.getSession();
+  asyncHandler(async (_req: AuthedRequest, res: Response) => {
+    const session = await store.getSession();
     if (!session.phase1) {
       res.status(400).json({ error: 'Run Phase 1 first.' });
       return;
@@ -1168,20 +1204,20 @@ app.post(
       'sample_EDS_enriched.csv',
       session.phase1,
     );
-    store.savePhase2(result);
+    await store.savePhase2(result);
     res.json(result);
-  },
+  }),
 );
 
 app.get(
   '/api/export/:dataset',
   requireAuth,
   requireExportPermission,
-  async (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     try {
       const { dataset } = req.params;
       const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
-      const session = store.getSession();
+      const session = await store.getSession();
 
       let columns: readonly string[];
       let rows: Record<string, string>[];
@@ -1262,7 +1298,7 @@ app.get(
         }
       }
 
-      store.addAuditLog(
+      await store.addAuditLog(
         'DATA_EXPORTED',
         req.user!.email,
         null,
@@ -1301,7 +1337,7 @@ app.get(
     } catch {
       res.status(500).json({ error: 'Export failed.' });
     }
-  },
+  }),
 );
 
 // Return 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
@@ -1327,8 +1363,16 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'Internal server error.' });
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(
-    `CRM Data Enrichment & Segmentation Pipeline API listening on http://${HOST}:${PORT}`,
-  );
+async function startServer(): Promise<void> {
+  await store.init();
+  app.listen(PORT, HOST, () => {
+    console.log(
+      `CRM Data Enrichment & Segmentation Pipeline API listening on http://${HOST}:${PORT} (storage: ${store.backendName})`,
+    );
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
 });

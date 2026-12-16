@@ -10,6 +10,7 @@ services:
       PORT: "3001"
       HOST: "0.0.0.0"
       DATA_DIR: /app/data
+      DATABASE_URL: ${DATABASE_URL:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}

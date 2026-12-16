@@ -15,7 +15,7 @@ import {
   type PipelineSettings,
   type TabularRow,
 } from '../../shared/pipelineTypes.js';
-import { resolveServerAiCredentials } from '../db.js';
+import { createSqliteStore, resolveServerAiCredentials } from '../db.js';
 import {
   extractJsonPayload,
   matchPersonalDomainTypo,
@@ -724,5 +724,57 @@ describe('Incomplete Sheets & Dynamic Domain Learning', () => {
     expect(creds.provider).toBe('anthropic');
     expect(creds.model).toBe('claude-3-5-haiku-latest');
     expect(creds.apiKey).toBe('sk-ant-api03-testkey9999');
+  });
+
+  it('persists users, auth sessions, settings, and audit logs via PipelineStore', async () => {
+    const testStore = createSqliteStore(':memory:');
+    await testStore.init();
+
+    try {
+      expect(testStore.backendName).toBe('sqlite');
+      expect(await testStore.getUserCount()).toBe(0);
+
+      const admin = await testStore.createUser({
+        email: 'admin@company.com',
+        name: 'Primary Admin',
+        password: 'StrongPassword123',
+        role: 'admin',
+        status: 'active',
+        canExport: true,
+      });
+      expect(admin.id).toBe(1);
+      expect(await testStore.getUserCount()).toBe(1);
+
+      await expect(
+        testStore.updateUser(admin.id, { status: 'disabled' }),
+      ).rejects.toThrow(/last active Admin/i);
+
+      const token = generateSessionToken();
+      await testStore.createAuthSession(admin.id, token, '127.0.0.1', 'vitest');
+      const authed = await testStore.getUserBySessionToken(token);
+      expect(authed?.email).toBe('admin@company.com');
+
+      await testStore.deleteAuthSession(token);
+      expect(await testStore.getUserBySessionToken(token)).toBeNull();
+
+      const saved = await testStore.saveSettings({
+        personalDomains: ['gmail.com'],
+        knownBusinessDomains: ['acme.com', 'gmail.com'],
+      });
+      expect(saved.personalDomains).toEqual(['gmail.com']);
+      expect(saved.knownBusinessDomains).toEqual(['acme.com']);
+
+      await testStore.addAuditLog(
+        'TEST_EVENT',
+        admin.email,
+        null,
+        'Verified PipelineStore lifecycle.',
+        '127.0.0.1',
+      );
+      const logs = await testStore.listAuditLogs(10);
+      expect(logs[0]?.eventType).toBe('TEST_EVENT');
+    } finally {
+      await testStore.close();
+    }
   });
 });
