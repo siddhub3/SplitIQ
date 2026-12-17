@@ -1158,30 +1158,47 @@ export class PipelineStore {
     await this.driver.ensureActiveSessionRow(new Date().toISOString());
 
     // Optional headless admin bootstrap via environment variables
-    const envAdminEmail = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+    const rawAdminEmail = process.env.ADMIN_EMAIL ?? '';
+    const envAdminEmail = rawAdminEmail.trim().toLowerCase();
     const envAdminPassword = process.env.ADMIN_PASSWORD ?? '';
-    if (
-      (await this.getUserCount()) === 0 &&
-      envAdminEmail &&
-      envAdminPassword &&
-      validatePasswordStrength(envAdminPassword) === null
-    ) {
-      await this.createUser({
-        email: envAdminEmail,
-        name: 'System Admin',
-        password: envAdminPassword,
-        role: 'admin',
-        status: 'active',
-        canExport: true,
-        mustChangePassword: false,
-      });
-      await this.addAuditLog(
-        'ADMIN_BOOTSTRAP',
-        envAdminEmail,
-        envAdminEmail,
-        'Initial admin seeded from environment variables.',
-        'local',
-      );
+    const userCount = await this.getUserCount();
+    if (userCount === 0 && (envAdminEmail || envAdminPassword)) {
+      if (!envAdminEmail || !envAdminPassword) {
+        console.warn(
+          '[bootstrap] Skipping env admin bootstrap: both ADMIN_EMAIL and ADMIN_PASSWORD must be set.',
+        );
+      } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(envAdminEmail)) {
+        console.warn(
+          '[bootstrap] Skipping env admin bootstrap: ADMIN_EMAIL is not a valid email address.',
+        );
+      } else {
+        const pwError = validatePasswordStrength(envAdminPassword);
+        if (pwError) {
+          console.warn(
+            `[bootstrap] Skipping env admin bootstrap: ADMIN_PASSWORD failed validation (${pwError})`,
+          );
+        } else {
+          await this.createUser({
+            email: envAdminEmail,
+            name: (process.env.ADMIN_NAME ?? '').trim() || 'System Admin',
+            password: envAdminPassword,
+            role: 'admin',
+            status: 'active',
+            canExport: true,
+            mustChangePassword: false,
+          });
+          await this.addAuditLog(
+            'ADMIN_BOOTSTRAP',
+            envAdminEmail,
+            envAdminEmail,
+            'Initial admin seeded from environment variables.',
+            'local',
+          );
+          console.log(
+            `[bootstrap] Initial admin account created for ${envAdminEmail}.`,
+          );
+        }
+      }
     }
   }
 

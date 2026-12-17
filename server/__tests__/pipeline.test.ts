@@ -777,4 +777,42 @@ describe('Incomplete Sheets & Dynamic Domain Learning', () => {
       await testStore.close();
     }
   });
+
+  it('seeds initial admin from ADMIN_EMAIL and ADMIN_PASSWORD only when valid', async () => {
+    const prevEmail = process.env.ADMIN_EMAIL;
+    const prevPassword = process.env.ADMIN_PASSWORD;
+
+    try {
+      // Weak password (< 10 chars) should skip seeding
+      process.env.ADMIN_EMAIL = 'boss@company.com';
+      process.env.ADMIN_PASSWORD = 'short1';
+      const weakStore = createSqliteStore(':memory:');
+      await weakStore.init();
+      try {
+        expect(await weakStore.getUserCount()).toBe(0);
+      } finally {
+        await weakStore.close();
+      }
+
+      // Valid email and strong password (>= 10 chars with letters + numbers) should seed admin
+      process.env.ADMIN_EMAIL = 'Boss@Company.com';
+      process.env.ADMIN_PASSWORD = 'StrongAdmin123';
+      const seededStore = createSqliteStore(':memory:');
+      await seededStore.init();
+      try {
+        expect(await seededStore.getUserCount()).toBe(1);
+        const admin = await seededStore.getUserByEmail('boss@company.com');
+        expect(admin?.role).toBe('admin');
+        expect(admin?.status).toBe('active');
+        expect(verifyPassword('StrongAdmin123', admin!.password_hash)).toBe(true);
+      } finally {
+        await seededStore.close();
+      }
+    } finally {
+      if (prevEmail === undefined) delete process.env.ADMIN_EMAIL;
+      else process.env.ADMIN_EMAIL = prevEmail;
+      if (prevPassword === undefined) delete process.env.ADMIN_PASSWORD;
+      else process.env.ADMIN_PASSWORD = prevPassword;
+    }
+  });
 });
