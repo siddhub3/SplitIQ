@@ -608,45 +608,58 @@ async function requestBatchFromProvider(
 ): Promise<string> {
   if (config.provider === 'gemini') {
     const ai = new GoogleGenAI({ apiKey: config.apiKey });
-    const interaction = await ai.interactions.create({
-      model: config.model || DEFAULT_AI_MODEL,
-      input: prompt,
-      store: false,
-      generation_config: {
-        thinking_level: 'minimal',
-        max_output_tokens: 2048,
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            classifications: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  domain: { type: 'string' },
-                  classification: {
-                    type: 'string',
-                    enum: ['personal', 'business'],
+    const runGeminiInteraction = async (targetModel: string) => {
+      const interaction = await ai.interactions.create({
+        model: targetModel,
+        input: prompt,
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+          max_output_tokens: 2048,
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              classifications: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    domain: { type: 'string' },
+                    classification: {
+                      type: 'string',
+                      enum: ['personal', 'business'],
+                    },
+                    confidence: {
+                      type: 'string',
+                      enum: ['high', 'medium', 'low'],
+                    },
+                    reason: { type: 'string' },
                   },
-                  confidence: {
-                    type: 'string',
-                    enum: ['high', 'medium', 'low'],
-                  },
-                  reason: { type: 'string' },
+                  required: ['domain', 'classification', 'confidence', 'reason'],
                 },
-                required: ['domain', 'classification', 'confidence', 'reason'],
               },
             },
+            required: ['classifications'],
           },
-          required: ['classifications'],
         },
-      },
-    });
-    return interaction.output_text ?? '';
+      });
+      return interaction.output_text ?? '';
+    };
+
+    const primaryModel = config.model || DEFAULT_AI_MODEL;
+    try {
+      return await runGeminiInteraction(primaryModel);
+    } catch (err) {
+      if (primaryModel !== DEFAULT_AI_MODEL) {
+        config.model = DEFAULT_AI_MODEL;
+        return await runGeminiInteraction(DEFAULT_AI_MODEL);
+      }
+      throw err;
+    }
   }
 
   if (config.provider === 'anthropic') {

@@ -1,7 +1,7 @@
 export const DEFAULT_BASE_CRM_URL =
   'https://mes.app.tdccommerce.com/relationships/customers/';
 
-export const DEFAULT_AI_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_AI_MODEL = 'gemini-3.5-flash-lite';
 
 export const DEFAULT_ROLE_PREFIXES: string[] = [
   'admin',
@@ -313,12 +313,11 @@ export const AI_PROVIDER_PRESETS: Record<ResolvedAiProvider, AiProviderPreset> =
     label: 'Google Gemini',
     defaultModel: DEFAULT_AI_MODEL,
     suggestedModels: [
+      'gemini-3.5-flash-lite',
       'gemini-4-hydrogen',
       'gemini-4-neon',
-      'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
     ],
-    keyPlaceholder: 'Paste Gemini key (AIza...)',
+    keyPlaceholder: 'Paste Gemini key (AIza... or AQ....)',
   },
   openai: {
     id: 'openai',
@@ -405,7 +404,7 @@ export function detectAiProvider(
   if (k.startsWith('sk-ant-')) return 'anthropic';
   if (k.startsWith('sk-or-')) return 'openrouter';
   if (k.startsWith('gsk_')) return 'groq';
-  if (k.startsWith('AIza')) return 'gemini';
+  if (k.startsWith('AIza') || k.startsWith('AQ.')) return 'gemini';
   if (k.startsWith('sk-')) return 'openai';
 
   const m = (configuredModel ?? '').trim().toLowerCase();

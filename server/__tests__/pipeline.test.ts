@@ -686,6 +686,7 @@ describe('Incomplete Sheets & Dynamic Domain Learning', () => {
 
   it('auto-detects any AI provider key format and maps effective models without breaking custom models', () => {
     expect(detectAiProvider('AIzaSyFakeGeminiKey123', 'auto')).toBe('gemini');
+    expect(detectAiProvider('AQ.Ab8RN6FakeGeminiKey', 'auto')).toBe('gemini');
     expect(detectAiProvider('sk-proj-FakeOpenAiKey123', 'auto')).toBe('openai');
     expect(detectAiProvider('sk-ant-api03-FakeClaudeKey', 'auto')).toBe('anthropic');
     expect(detectAiProvider('sk-or-v1-FakeRouterKey', 'auto')).toBe('openrouter');
