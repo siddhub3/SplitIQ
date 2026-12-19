@@ -717,16 +717,19 @@ export function runAuditGate(
     for (const col of EDS_FINAL_COLUMNS) {
       const val = (row[col] ?? '').trim();
       if (!val) {
-        blankErrorDetails.push(
-          `Row ${i + 1} (${row['Customer Name'] || 'Unknown'}): Blank "${col}"`,
-        );
+        // Blank Customer Name is permitted and preserved as empty string in Final EDS
+        if (col !== 'Customer Name') {
+          blankErrorDetails.push(
+            `Row ${i + 1} (${row['Customer Name'] || 'Unknown'}): Blank "${col}"`,
+          );
+        }
       } else if (val.startsWith('=')) {
         blankErrorDetails.push(
-          `Row ${i + 1} (${row['Customer Name']}): Formula detected in "${col}" ("${val}")`,
+          `Row ${i + 1} (${row['Customer Name'] || 'Blank Name'}): Formula detected in "${col}" ("${val}")`,
         );
       } else if (ERROR_TOKENS.has(val.toUpperCase())) {
         blankErrorDetails.push(
-          `Row ${i + 1} (${row['Customer Name']}): Error value "${val}" in "${col}"`,
+          `Row ${i + 1} (${row['Customer Name'] || 'Blank Name'}): Error value "${val}" in "${col}"`,
         );
       }
     }
@@ -738,7 +741,7 @@ export function runAuditGate(
     passed: blankErrorDetails.length === 0,
     summary:
       blankErrorDetails.length === 0
-        ? `All 6 columns across ${edsFinalRows.length} rows contain clean static non-blank values.`
+        ? `All required columns across ${edsFinalRows.length} rows contain clean static non-blank values (blank Customer Names kept).`
         : `${blankErrorDetails.length} blank, formula, or error value(s) detected.`,
     details: blankErrorDetails.slice(0, 25),
   };

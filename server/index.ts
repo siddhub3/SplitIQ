@@ -9,6 +9,7 @@ import {
   EDS_FINAL_COLUMNS,
   RDS_FILTERED_COLUMNS,
   type EmailClassification,
+  type PipelineSessionState,
   type PipelineSettings,
   type PublicUser,
   type UserRole,
@@ -24,6 +25,7 @@ import {
   processPhase1,
   processPhase2,
   reclassifyPhase1,
+  runAuditGate,
 } from './pipeline.js';
 import {
   buildSampleEdsRowsFromDs,
@@ -774,11 +776,38 @@ app.post(
   }),
 );
 
+async function refreshAuditGateIfNeeded(
+  session: PipelineSessionState,
+): Promise<PipelineSessionState> {
+  if (session.phase1 && session.phase2 && !session.phase2.auditGate.passed) {
+    const emailById = new Map(
+      session.phase1.rdsFiltered.map((r) => [
+        (r['id'] ?? '').trim(),
+        normalizeEmail(r['Email'] ?? ''),
+      ]),
+    );
+    const trace = session.phase2.edsFinalRows.map(
+      (r) => emailById.get((r['id'] ?? '').trim()) ?? '',
+    );
+    const updatedGate = runAuditGate(
+      session.phase2.edsFinalRows,
+      trace,
+      session.phase1.rdsFiltered,
+    );
+    if (updatedGate.passed) {
+      session.phase2 = { ...session.phase2, auditGate: updatedGate };
+      await store.savePhase2(session.phase2);
+    }
+  }
+  return session;
+}
+
 app.get(
   '/api/session',
   requireAuth,
   asyncHandler(async (_req: AuthedRequest, res: Response) => {
-    res.json(await store.getSession());
+    const session = await refreshAuditGateIfNeeded(await store.getSession());
+    res.json(session);
   }),
 );
 
@@ -1217,7 +1246,7 @@ app.get(
     try {
       const { dataset } = req.params;
       const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
-      const session = await store.getSession();
+      const session = await refreshAuditGateIfNeeded(await store.getSession());
 
       let columns: readonly string[];
       let rows: Record<string, string>[];

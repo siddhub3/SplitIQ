@@ -361,6 +361,35 @@ describe('Phase 2 EDS Processing, Tier Priority & Audit Gate', () => {
     ).toBe(false);
   });
 
+  it('allows blank Customer Name in Final EDS and preserves empty string when RDS also has blank name', () => {
+    const rdsRows = [
+      makeRdsRow({
+        'Customer Name': '',
+        Email: 'noname@gmail.com',
+        id: '9001',
+        crmEntityProfileId: '99001',
+      }),
+    ];
+    const p1 = processPhase1(
+      { headers: [...RDS_INPUT_COLUMNS], rows: rdsRows },
+      'rds_blank_name.csv',
+      defaultSettings,
+    );
+
+    const edsRows = buildSampleEdsRowsFromDs(p1.dsRows);
+    expect(edsRows[0]['Customer Name']).toBe('');
+
+    const p2 = processPhase2(
+      { headers: [...EDS_REQUIRED_COLUMNS], rows: edsRows },
+      'eds_blank_name.csv',
+      p1,
+    );
+
+    expect(p2.auditGate.passed).toBe(true);
+    expect(p2.edsFinalRows).toHaveLength(1);
+    expect(p2.edsFinalRows[0]['Customer Name']).toBe('');
+  });
+
   it('processes 5,000 rows in milliseconds', () => {
     const manyRows: TabularRow[] = [];
     for (let i = 0; i < 5000; i++) {
